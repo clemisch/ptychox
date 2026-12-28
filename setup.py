@@ -7,6 +7,6 @@ setup(
     author="Clemens Schmid",
     author_email="clemens.schmid@psi.ch",
     packages=["ptychox"],
-    install_requires=["numpy", "scipy", "jax", "numexpr"],
+    install_requires=["numpy", "scipy", "jax", "numexpr", "equinox", "optax"],
     license="MIT",
 )

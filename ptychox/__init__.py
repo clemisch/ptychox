@@ -4,4 +4,6 @@ from . import lbfgs
 from . import pie
 from . import physics
 from . import prop
+from . import refine
+from . import scan
 from . import utils

@@ -9,8 +9,10 @@ This is a standalone ptychox example.  It reads the CXI file directly with
 h5py; cdtools and PyTorch are not required.
 """
 
+from dataclasses import replace
 from pathlib import Path
 
+import equinox as eqx
 import h5py
 import jax
 import jax.numpy as jnp
@@ -95,38 +97,12 @@ intensities = np.maximum(patterns - dark[None], 0)
 amplitudes = np.sqrt(intensities, dtype=np.float32)
 probe_shape = amplitudes.shape[-2:]
 
-# This reproduces cdtools.initializers.exit_wave_geometry.
-detector_extent_basis = detector_basis * np.asarray(
-    probe_shape, dtype=np.float64
+# Project the translations onto the two detector axes, i.e. the array axes.
+detector_pixel_size = np.linalg.norm(detector_basis, axis=0)
+positions = translations @ (detector_basis / detector_pixel_size)
+pixel_size = px.physics.get_farfield_pixel_size(
+    probe_shape, wavelength, distance, detector_pixel_size
 )
-object_basis = (
-    np.linalg.pinv(detector_extent_basis).T * wavelength * distance
-)
-positions = translations @ np.linalg.pinv(object_basis).T
-
-# leaves some room for the position refinement
-padding = 10
-position_min = positions.min(axis=0) - padding
-position_range = positions.max(axis=0) - positions.min(axis=0)
-object_shape = (
-    np.ceil(position_range).astype(np.int32)
-    + np.asarray(probe_shape, dtype=np.int32)
-    + 2 * padding
-)
-
-# cdtools addresses crops by their upper-left corner.  ptychox addresses
-# them as offsets from the centered crop, with opposite sign.
-crop_starts = positions - position_min
-centered_start = object_shape // 2 - np.asarray(probe_shape) // 2
-shifts = centered_start[None] - crop_starts
-
-# Follow the cdtools example's raster-grid-pathology workaround.  As in cdtools,
-# this is only an initial guess: the positions are refined below.
-rng = np.random.default_rng(random_seed)
-shifts = shifts.astype(np.float32)
-shifts -= rng.normal(scale=0.7, size=shifts.shape).astype(np.float32)
-
-pixel_sizes = np.linalg.norm(object_basis, axis=0)
 
 # cdtools' SHARP-style probe guess, including the 2 micrometre propagation
 # and radius-50 support used in gold_ball_ptycho.py.
@@ -135,7 +111,7 @@ probe = px.prop.from_farfield(
     jnp.asarray(np.sqrt(mean_intensity), dtype=jnp.complex64)
 )
 kernel = px.prop.get_kernel_angular_spectrum(
-    probe.shape, float(pixel_sizes.mean()), wavelength, 2e-6
+    probe.shape, float(pixel_size.mean()), wavelength, 2e-6
 )
 probe = px.prop.to_nearfield(probe, kernel)
 
@@ -145,32 +121,6 @@ radius = np.sqrt(
     + (xx - (probe.shape[1] - 1) / 2) ** 2
 )
 probe = (probe * jnp.asarray(radius < 50)).astype(jnp.complex64)
-
-object_shape = tuple(int(n) for n in object_shape)
-obj = jnp.ones(object_shape, dtype=jnp.complex64)
-amplitudes = jnp.asarray(amplitudes)
-shifts = jnp.asarray(shifts)
-n_selected = len(amplitudes)
-
-print(f"frames: {n_selected} of {n_frames}")
-print(f"detector/probe shape: {probe_shape}")
-print(f"object shape: {object_shape}")
-print(f"object pixel size: {pixel_sizes.mean() * 1e9:.3f} nm")
-
-###############################################################################
-# DM INITIALIZATION
-###############################################################################
-
-psi = px.dm.get_exit_waves(obj, probe, shifts)
-for _ in tqdm(range(n_dm_iterations), desc="DM"):
-    psi, obj, _ = px.dm.step(
-        psi, obj, probe, amplitudes, shifts, update_probe=False
-    )
-del psi
-
-###############################################################################
-# ML
-###############################################################################
 
 # Start the additional modes as x * probe and y * probe.  They stay localized
 # in both planes, unlike random modes, which scatter over the whole detector.
@@ -184,65 +134,89 @@ if not 1 <= n_modes <= len(modes):
     raise ValueError(f"n_modes must be between 1 and {len(modes)}")
 probes = jnp.stack(modes[:n_modes])
 
-# Normalize the probe, such that all parameters are of order one and a single
-# learning rate works for object, probe and positions (in pixels).
-probe_scale = float(jnp.sqrt(jnp.mean(jnp.abs(probe) ** 2)))
-probes = probes / probe_scale
+scan = px.scan.Scan.from_farfield(
+    positions, probes, wavelength, distance, detector_pixel_size, name="gold"
+)
 
-params = {
-    "obj": jnp.stack([obj.real, obj.imag]),
-    "probes": jnp.stack([probes.real, probes.imag]),
-    "shifts": shifts,
-    # sqrt of background intensity, in units of `probe_scale`
-    "background": jnp.full(probe_shape, 0.03, dtype=jnp.float32),
-}
+# Follow the cdtools example's raster-grid-pathology workaround.  As in cdtools,
+# this is only an initial guess: the positions are refined below.
+rng = np.random.default_rng(random_seed)
+jitter = -rng.normal(scale=0.7, size=scan.shifts.shape)
+probe_rms = jnp.sqrt(jnp.mean(jnp.abs(probe) ** 2))
+scan = replace(
+    scan,
+    shift_offsets=jnp.asarray(jitter, dtype=jnp.float32),
+    background=jnp.full(probe_shape, 0.03 * probe_rms, dtype=jnp.float32),
+)
 
+amplitudes = jnp.asarray(amplitudes)
+n_selected = len(amplitudes)
 
-@jax.jit
-def get_cost(params, index):
-    obj = params["obj"][0] + 1j * params["obj"][1]
-    probes = probe_scale * (params["probes"][0] + 1j * params["probes"][1])
-    background = jnp.square(probe_scale * params["background"])
+print(f"frames: {n_selected} of {n_frames}")
+print(f"detector/probe shape: {probe_shape}")
+print(f"object shape: {scan.object.shape}")
+print(f"object pixel size: {pixel_size.mean() * 1e9:.3f} nm")
 
-    def get_cost_shot(amplitude, shift):
-        exits = jax.vmap(px.utils.get_exit_wave, (None, 0, None))(
-            obj, probes, shift
-        )
-        fwds = jax.vmap(px.prop.to_farfield)(exits)
-        intensity = jnp.sum(fwds.real ** 2 + fwds.imag ** 2, axis=0)
-        # small offset keeps the gradient of the sqrt finite
-        predicted = jnp.sqrt(intensity + background + 1e-3)
-        cost = jnp.sum(jnp.square(predicted - amplitude))
-        return cost
+###############################################################################
+# DM INITIALIZATION
+###############################################################################
 
-    costs = jax.vmap(get_cost_shot)(amplitudes[index], params["shifts"][index])
-    cost = jnp.sum(costs) / jnp.sum(jnp.square(amplitudes[index]))
+obj = scan.object
+shifts = scan.shifts + scan.shift_offsets
+psi = px.dm.get_exit_waves(obj, probe, shifts)
+for _ in tqdm(range(n_dm_iterations), desc="DM"):
+    psi, obj, _ = px.dm.step(
+        psi, obj, probe, amplitudes, shifts, update_probe=False
+    )
+del psi
+scan = replace(scan, object=obj)
 
-    return cost
+###############################################################################
+# ML
+###############################################################################
 
+schedule = px.refine.get_schedule(scan)
+schedule.object = True
+schedule.probes = True
+schedule.shift_offsets = True
+schedule.background = True
 
-# Lower the learning rate towards the end to average out minibatch noise.
+learning_rates = px.refine.get_learning_rates(scan, learning_rate)
+learning_rates = eqx.filter(learning_rates, schedule)
+active, passive = eqx.partition(scan, schedule)
+
+# Relative learning rate, lowered towards the end to average out minibatch noise.
 # The last incomplete batch of an epoch is dropped.
 batch_size = min(batch_size, n_selected)
 n_batches = n_selected // batch_size
-schedule = optax.piecewise_constant_schedule(
-    learning_rate,
+decay = optax.piecewise_constant_schedule(
+    1.0,
     {
         int(0.5 * n_epochs) * n_batches: 0.3,
         int(0.8 * n_epochs) * n_batches: 1 / 3,
     },
 )
-optimizer = optax.adam(schedule)
-opt_state = optimizer.init(params)
+# Treat real and imaginary parts as separate parameters, Adam takes smaller steps
+# for complex ones.
+optimizer = optax.contrib.split_real_and_imaginary(optax.adam(decay))
+opt_state = optimizer.init(active)
 
 
 @jax.jit
-def step(params, opt_state, index):
-    cost, grads = jax.value_and_grad(get_cost)(params, index)
-    updates, opt_state = optimizer.update(grads, opt_state, params)
-    params = optax.apply_updates(params, updates)
+def step(active, passive, opt_state, ampls, index):
+    def get_cost(active):
+        scan = eqx.combine(active, passive)
+        cost = px.scan.get_cost(ampls, scan.select(index))
+        return cost
 
-    return params, opt_state, cost
+    cost, grads = jax.value_and_grad(get_cost)(active)
+    # jax returns the conjugate of the direction of steepest ascent
+    grads = jax.tree.map(jnp.conj, grads)
+    updates, opt_state = optimizer.update(grads, opt_state, active)
+    updates = jax.tree.map(jnp.multiply, updates, learning_rates)
+    active = optax.apply_updates(active, updates)
+
+    return active, opt_state, cost
 
 
 fig, axes = plt.subplots(2, 2, figsize=(9, 8))
@@ -268,14 +242,16 @@ for epoch in progress:
     costs = []
     for batch in range(n_batches):
         index = jnp.asarray(order[batch * batch_size:(batch + 1) * batch_size])
-        params, opt_state, cost = step(params, opt_state, index)
+        active, opt_state, cost = step(
+            active, passive, opt_state, amplitudes[index], index
+        )
         costs.append(cost)
     residuals.append(float(jnp.sqrt(jnp.mean(jnp.stack(costs)))))
     progress.set_postfix(residual=f"{residuals[-1]:.4f}")
 
     if (epoch + 1) % plot_every == 0:
-        obj = params["obj"][0] + 1j * params["obj"][1]
-        probe = probe_scale * (params["probes"][0, 0] + 1j * params["probes"][1, 0])
+        obj = active.object
+        probe = active.probes[0]
         for artist, image in zip(
             images,
             (jnp.abs(obj), jnp.angle(obj), jnp.abs(probe), jnp.angle(probe)),
@@ -286,13 +262,15 @@ for epoch in progress:
         fig.canvas.draw_idle()
         plt.pause(1e-3)
 
-obj = np.asarray(params["obj"][0] + 1j * params["obj"][1])
-probes = probe_scale * np.asarray(params["probes"][0] + 1j * params["probes"][1])
+scan = eqx.combine(active, passive)
 
 # Modes are only defined up to a unitary mixing, make them orthogonal and sort
 # them by power.
-_, s, vh = np.linalg.svd(probes.reshape(n_modes, -1), full_matrices=False)
-probes = (s[:, None] * vh).reshape(probes.shape)
+_, s, vh = np.linalg.svd(
+    np.asarray(scan.probes).reshape(n_modes, -1), full_matrices=False
+)
+probes = (s[:, None] * vh).reshape(scan.probes.shape)
+scan = replace(scan, probes=jnp.asarray(probes))
 
 # same definition as in dm_gold.py, evaluated in batches to limit memory
 error = 0.0
@@ -300,7 +278,8 @@ norm = 0.0
 for start in range(0, n_selected, batch_size):
     index = jnp.arange(start, min(start + batch_size, n_selected))
     batch_norm = float(jnp.sum(jnp.square(amplitudes[index])))
-    error += float(get_cost(params, index)) * batch_norm
+    cost = px.scan.get_cost(amplitudes[index], scan.select(index))
+    error += float(cost) * batch_norm
     norm += batch_norm
 residual = np.sqrt(error / norm)
 
@@ -308,27 +287,24 @@ print(f"final residual: {residual:.4f}")
 print(f"mode power fractions: {np.round(s ** 2 / np.sum(s ** 2), 3)}")
 np.savez_compressed(
     output_path,
-    object=obj,
-    probe=probes,
-    shifts=np.asarray(params["shifts"]),
-    background=np.square(probe_scale * np.asarray(params["background"])),
-    object_basis=object_basis,
+    object=np.asarray(scan.object),
+    probe=np.asarray(scan.probes),
+    shifts=np.asarray(scan.shifts),
+    shift_offsets=np.asarray(scan.shift_offsets),
+    background=np.square(np.asarray(scan.background)),
+    pixel_size_m=np.asarray(scan.pixel_size_m),
     dark=dark,
     residual=residual,
     residuals=np.asarray(residuals),
 )
 print(f"saved: {output_path}")
 
-if show_plot:
-    plt.show()
-
-
-
-
-nominal = positions - positions.mean(axis=0)
-refined = -np.asarray(params["shifts"])
-refined = refined - refined.mean(axis=0)
-delta = refined - nominal
+# Position corrections in pixels.  Shifts have the opposite sign of positions and
+# a global offset is arbitrary.
+nominal = -np.asarray(scan.shifts)
+nominal = nominal - nominal.mean(axis=0)
+delta = -np.asarray(scan.shift_offsets)
+delta = delta - delta.mean(axis=0)
 
 fig, ax = plt.subplots(1, 2, figsize=(13, 6))
 q = ax[0].quiver(
@@ -339,10 +315,13 @@ q = ax[0].quiver(
 fig.colorbar(q, ax=ax[0], label="|correction| [px]")
 ax[0].set_aspect("equal")
 ax[0].invert_yaxis()
-ax[0].set_title("refined - nominal (arrows 2x)")
+ax[0].set_title("refined - nominal (arrows to scale)")
 ax[1].plot(delta[:, 0], label="y")
 ax[1].plot(delta[:, 1], label="x")
 ax[1].set_xlabel("frame")
 ax[1].set_ylabel("correction [px]")
 ax[1].legend()
 fig.tight_layout()
+
+if show_plot:
+    plt.show()
