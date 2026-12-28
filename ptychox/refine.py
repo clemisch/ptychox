@@ -32,3 +32,24 @@ def get_learning_rates(scan, learning_rate):
         learning_rates.background = learning_rate * probe_rms
 
     return learning_rates
+
+
+@jax.jit
+def get_cost(ampls, scan, ampls_std=None):
+    """
+    Squared amplitude error, normalized by the measured intensity.
+
+    ampls_std: uncertainty of ampls, broadcastable to (N, Y, X). None means a
+        constant, as for pure photon noise, where it is 1/2 for all but the
+        lowest counts. Use inf to mask pixels, ampls has to be finite there.
+
+    For minibatches: get_cost(ampls[index], scan.select(index))
+    """
+    if ampls_std is None:
+        ampls_std = 1.
+
+    residuals = (scan.get_forward() - ampls) / ampls_std
+    norm = jnp.sum(jnp.square(ampls / ampls_std))
+    cost = jnp.sum(jnp.square(residuals)) / norm
+
+    return cost

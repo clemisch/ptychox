@@ -120,42 +120,29 @@ class Scan:
         )
 
 
-@jax.jit
-def get_forward(scan):
-    """Predicted amplitudes on the detector, (N, Y, X)."""
-    is_nearfield = scan.kernel is not None
+    @jax.jit
+    def get_forward(self):
+        """Predicted amplitudes on the detector, (N, Y, X)."""
+        is_nearfield = self.kernel is not None
 
-    def get_field(probe, shift):
-        # In the far-field, a shifted exit wave only adds a phase. In the
-        # near-field it has to be in the frame of the detector.
-        exit = utils.get_exit_wave(scan.object, probe, shift, reshift=is_nearfield)
-        if is_nearfield:
-            field = prop.to_nearfield(exit, scan.kernel)
-        else:
-            field = prop.to_farfield(exit)
-        return field
+        def get_field(probe, shift):
+            # In the far-field, a shifted exit wave only adds a phase. In the
+            # near-field it has to be in the frame of the detector.
+            exit = utils.get_exit_wave(self.object, probe, shift, reshift=is_nearfield)
+            if is_nearfield:
+                field = prop.to_nearfield(exit, self.kernel)
+            else:
+                field = prop.to_farfield(exit)
+            return field
 
-    def get_amplitude(shift):
-        fields = jax.vmap(get_field, (0, None))(scan.probes, shift)
-        intensity = jnp.sum(jnp.square(fields.real) + jnp.square(fields.imag), axis=0)
-        if scan.background is not None:
-            intensity += jnp.square(scan.background)
-        amplitude = jnp.sqrt(intensity + EPS)
-        return amplitude
+        def get_amplitude(shift):
+            fields = jax.vmap(get_field, (0, None))(self.probes, shift)
+            intensity = jnp.sum(jnp.square(fields.real) + jnp.square(fields.imag), axis=0)
+            if self.background is not None:
+                intensity += jnp.square(self.background)
+            amplitude = jnp.sqrt(intensity + EPS)
+            return amplitude
 
-    ampls = jax.vmap(get_amplitude)(scan.shifts + scan.shift_offsets)
+        ampls = jax.vmap(get_amplitude)(self.shifts + self.shift_offsets)
 
-    return ampls
-
-
-@jax.jit
-def get_cost(ampls, scan):
-    """
-    Squared amplitude error, normalized by the measured intensity.
-
-    For minibatches: get_cost(ampls[index], scan.select(index))
-    """
-    residuals = get_forward(scan) - ampls
-    cost = jnp.sum(jnp.square(residuals)) / jnp.sum(jnp.square(ampls))
-
-    return cost
+        return ampls

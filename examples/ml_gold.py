@@ -206,7 +206,7 @@ opt_state = optimizer.init(active)
 def step(active, passive, opt_state, ampls, index):
     def get_cost(active):
         scan = eqx.combine(active, passive)
-        cost = px.scan.get_cost(ampls, scan.select(index))
+        cost = px.refine.get_cost(ampls, scan.select(index))
         return cost
 
     cost, grads = jax.value_and_grad(get_cost)(active)
@@ -278,7 +278,7 @@ norm = 0.0
 for start in range(0, n_selected, batch_size):
     index = jnp.arange(start, min(start + batch_size, n_selected))
     batch_norm = float(jnp.sum(jnp.square(amplitudes[index])))
-    cost = px.scan.get_cost(amplitudes[index], scan.select(index))
+    cost = px.refine.get_cost(amplitudes[index], scan.select(index))
     error += float(cost) * batch_norm
     norm += batch_norm
 residual = np.sqrt(error / norm)
