@@ -7,6 +7,7 @@ from . import prop, utils
 
 
 EPS = 1e-6
+EPS_OBJ = 1e-3
 
 
 @jax.jit
@@ -72,7 +73,9 @@ def get_object(psi, probe, shifts, o_shape):
         axis=0,
     )
 
-    obj = nom / (denom + EPS)
+    # Relative to the illumination, otherwise barely illuminated pixels blow up
+    # and spoil the subsequent probe update.
+    obj = nom / (denom + EPS_OBJ * jnp.max(denom))
 
     return obj
 
@@ -92,7 +95,11 @@ def project_overlap(psi, obj, probe, shifts, update_probe=True):
 
 @partial(jax.jit, static_argnames="update_probe")
 def step(psi, obj, probe, ampls, shifts, beta=1.0, update_probe=True):
-    """Perform one Difference Map iteration.
+    """Perform one relaxed Difference Map (RAAR) iteration.
+
+    ``beta=1`` is the plain Difference Map.  ``beta < 1`` (e.g. 0.8) relaxes
+    towards the overlap projection, which prevents drifting when data and model
+    are inconsistent (noise, partial coherence, position errors).
 
     ``psi`` is the persistent DM state.  The object and probe are the current
     factorization used to evaluate the non-convex overlap projection.
@@ -101,5 +108,5 @@ def step(psi, obj, probe, ampls, shifts, beta=1.0, update_probe=True):
         psi, obj, probe, shifts, update_probe
     )
     psi_modulus = project_amplitudes(2 * psi_overlap - psi, ampls)
-    psi = psi + beta * (psi_modulus - psi_overlap)
+    psi = beta * (psi + psi_modulus - psi_overlap) + (1 - beta) * psi_overlap
     return psi, obj, probe
