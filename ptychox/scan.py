@@ -19,6 +19,7 @@ EPS = 1e-3
         "probes",
         "shifts",
         "shift_offsets",
+        "weights",
         "background",
         "kernel",
         "pixel_size_m",
@@ -35,6 +36,9 @@ class Scan:
     probes: (n_modes, Y, X), complex, mutually incoherent modes
     shifts: (N, 2), nominal shifts of the object in pixels, see utils.get_obj_crop
     shift_offsets: (N, 2), (refinable) corrections, added to shifts
+    weights: (N,), real factor on the amplitude of the probe per frame, i.e.
+        intensities scale with its square, or None. Only defined up to a factor
+        that is shared with probes.
     background: (Y, X), sqrt of a static background intensity, or None
     kernel: (Y, X), near-field propagator from sample to detector, see
         prop.get_kernel_*. None means far-field.
@@ -47,6 +51,7 @@ class Scan:
     probes: jax.Array
     shifts: jax.Array
     shift_offsets: jax.Array
+    weights: jax.Array | None
     background: jax.Array | None
     kernel: jax.Array | None
     pixel_size_m: jax.Array
@@ -101,6 +106,7 @@ class Scan:
             probes=probes,
             shifts=jnp.asarray(shifts, dtype="float32"),
             shift_offsets=jnp.zeros(shifts.shape, dtype="float32"),
+            weights=None,
             background=None,
             kernel=None,
             pixel_size_m=jnp.asarray(pixel_size_m, dtype="float32"),
@@ -113,11 +119,15 @@ class Scan:
 
     def select(self, index):
         """Scan with a subset of the frames, e.g. for minibatches."""
-        return replace(
+        weights = None if self.weights is None else self.weights[index]
+        scan = replace(
             self,
             shifts=self.shifts[index],
             shift_offsets=self.shift_offsets[index],
+            weights=weights,
         )
+
+        return scan
 
 
     @jax.jit
@@ -135,14 +145,16 @@ class Scan:
                 field = prop.to_farfield(exit)
             return field
 
-        def get_amplitude(shift):
+        def get_amplitude(shift, weight):
             fields = jax.vmap(get_field, (0, None))(self.probes, shift)
             intensity = jnp.sum(jnp.square(fields.real) + jnp.square(fields.imag), axis=0)
+            if weight is not None:
+                intensity *= jnp.square(weight)
             if self.background is not None:
                 intensity += jnp.square(self.background)
             amplitude = jnp.sqrt(intensity + EPS)
             return amplitude
 
-        ampls = jax.vmap(get_amplitude)(self.shifts + self.shift_offsets)
+        ampls = jax.vmap(get_amplitude)(self.shifts + self.shift_offsets, self.weights)
 
         return ampls

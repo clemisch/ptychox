@@ -1,8 +1,8 @@
 """Maximum likelihood reconstruction of the cdtools gold-ball data.
 
 A few fixed-probe Difference Map iterations initialize the object. Then object,
-probe modes, scan positions and a static background are refined jointly with
-minibatch Adam on the amplitude error, i.e. the (variance-stabilized) Gaussian
+probe modes, scan positions, the beam intensity per frame and a static background
+are refined jointly with minibatch Adam on the amplitude error, i.e. the (variance-stabilized) Gaussian
 approximation of the Poisson likelihood.
 
 This is a standalone ptychox example.  It reads the CXI file directly with
@@ -34,7 +34,7 @@ n_dm_iterations = 10
 n_epochs = 60
 batch_size = 50
 learning_rate = 0.02
-n_modes = 5
+n_modes = 3
 scan_stride = 1
 random_seed = 0
 plot_every = 2
@@ -148,6 +148,7 @@ probe_rms = jnp.sqrt(jnp.mean(jnp.abs(probe) ** 2))
 scan = replace(
     scan,
     shift_offsets=jnp.asarray(jitter, dtype=jnp.float32),
+    weights=jnp.ones(len(jitter), dtype=jnp.float32),
     background=jnp.full(probe_shape, 0.03 * probe_rms, dtype=jnp.float32),
 )
 
@@ -181,6 +182,7 @@ schedule = px.refine.get_schedule(scan)
 schedule.object = True
 schedule.probes = True
 schedule.shift_offsets = True
+schedule.weights = True
 schedule.background = True
 
 learning_rates = px.refine.get_learning_rates(scan, learning_rate)
@@ -274,6 +276,14 @@ _, s, vh = np.linalg.svd(
 probes = (s[:, None] * vh).reshape(scan.probes.shape)
 scan = replace(scan, probes=jnp.asarray(probes))
 
+# A common factor of weights and probes is arbitrary, set the RMS weight to one.
+weight_rms = jnp.sqrt(jnp.mean(jnp.square(scan.weights)))
+scan = replace(
+    scan,
+    weights=scan.weights / weight_rms,
+    probes=scan.probes * weight_rms,
+)
+
 # same definition as in dm_gold.py, evaluated in batches to limit memory
 error = 0.0
 norm = 0.0
@@ -293,6 +303,7 @@ np.savez_compressed(
     probe=np.asarray(scan.probes),
     shifts=np.asarray(scan.shifts),
     shift_offsets=np.asarray(scan.shift_offsets),
+    weights=np.asarray(scan.weights),
     background=np.square(np.asarray(scan.background)),
     pixel_size_m=np.asarray(scan.pixel_size_m),
     dark=dark,
@@ -311,6 +322,12 @@ delta = delta - delta.mean(axis=0)
 fig, ax = plt.subplots(1, 1, figsize=(8, 6))
 ax.scatter(*nominal.T, marker="x")
 ax.scatter(*(nominal + delta).T, marker="+")
+
+fig, ax = plt.subplots(figsize=(7, 4))
+ax.plot(np.square(np.asarray(scan.weights)))
+ax.set_xlabel("frame")
+ax.set_ylabel("relative beam intensity")
+fig.tight_layout()
 
 if show_plot:
     plt.show()
