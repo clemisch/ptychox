@@ -3,7 +3,8 @@ import jax
 import jax.numpy as jnp
 from functools import partial
 
-τ = 2 * np.pi
+π = np.pi
+τ = 2 * π
 
 
 @jax.jit
