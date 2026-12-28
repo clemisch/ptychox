@@ -34,7 +34,7 @@ n_dm_iterations = 10
 n_epochs = 60
 batch_size = 50
 learning_rate = 0.02
-n_modes = 3
+n_modes = 5
 scan_stride = 1
 random_seed = 0
 plot_every = 2
@@ -93,7 +93,7 @@ translations = translations[selected]
 
 # The dataset has no detector mask.  Treat the mean recorded dark as a
 # fixed background estimate and clip negative photon estimates.
-intensities = np.maximum(patterns - dark[None], 0)
+intensities = np.maximum(patterns - dark[None] + 1, 0)
 amplitudes = np.sqrt(intensities, dtype=np.float32)
 probe_shape = amplitudes.shape[-2:]
 
@@ -122,17 +122,19 @@ radius = np.sqrt(
 )
 probe = (probe * jnp.asarray(radius < 50)).astype(jnp.complex64)
 
-# Start the additional modes as x * probe and y * probe.  They stay localized
-# in both planes, unlike random modes, which scatter over the whole detector.
+# Start with probe * x^i * y^j, orthogonalized and sorted by order i + j.  These
+# modes stay localized in both planes, unlike random modes, which scatter over
+# the whole detector.
 weight = np.abs(np.asarray(probe)) ** 2
-modes = [probe]
-for coord in (yy, xx):
-    coord = coord - np.sum(weight * coord) / np.sum(weight)
-    coord = coord / np.sqrt(np.sum(weight * coord ** 2) / np.sum(weight))
-    modes.append(0.3 * probe * coord)
-if not 1 <= n_modes <= len(modes):
-    raise ValueError(f"n_modes must be between 1 and {len(modes)}")
-probes = jnp.stack(modes[:n_modes])
+y = yy - np.sum(weight * yy) / np.sum(weight)
+x = xx - np.sum(weight * xx) / np.sum(weight)
+y = y / np.sqrt(np.sum(weight * y ** 2) / np.sum(weight))
+x = x / np.sqrt(np.sum(weight * x ** 2) / np.sum(weight))
+powers = [(n - i, i) for n in range(n_modes) for i in range(n + 1)][:n_modes]
+modes = np.stack([np.asarray(probe) * y ** i * x ** j for i, j in powers])
+q, _ = np.linalg.qr(modes.reshape(n_modes, -1).T)
+probes = 0.3 * np.linalg.norm(probe) * q.T.reshape(modes.shape)
+probes[0] = probe
 
 scan = px.scan.Scan.from_farfield(
     positions, probes, wavelength, distance, detector_pixel_size, name="gold"
@@ -306,22 +308,9 @@ nominal = nominal - nominal.mean(axis=0)
 delta = -np.asarray(scan.shift_offsets)
 delta = delta - delta.mean(axis=0)
 
-fig, ax = plt.subplots(1, 2, figsize=(13, 6))
-q = ax[0].quiver(
-    nominal[:, 1], nominal[:, 0], delta[:, 1], delta[:, 0],
-    np.linalg.norm(delta, axis=1),
-    angles="xy", scale_units="xy", scale=1., cmap="viridis",
-)
-fig.colorbar(q, ax=ax[0], label="|correction| [px]")
-ax[0].set_aspect("equal")
-ax[0].invert_yaxis()
-ax[0].set_title("refined - nominal (arrows to scale)")
-ax[1].plot(delta[:, 0], label="y")
-ax[1].plot(delta[:, 1], label="x")
-ax[1].set_xlabel("frame")
-ax[1].set_ylabel("correction [px]")
-ax[1].legend()
-fig.tight_layout()
+fig, ax = plt.subplots(1, 1, figsize=(8, 6))
+ax.scatter(*nominal.T, marker="x")
+ax.scatter(*(nominal + delta).T, marker="+")
 
 if show_plot:
     plt.show()
