@@ -9,4 +9,4 @@ build
 .ipynb_checkpoints
 
 /ext/
-
+*.npz
