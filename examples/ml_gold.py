@@ -100,9 +100,7 @@ probe_shape = amplitudes.shape[-2:]
 # Project the translations onto the two detector axes, i.e. the array axes.
 detector_pixel_size = np.linalg.norm(detector_basis, axis=0)
 positions = translations @ (detector_basis / detector_pixel_size)
-pixel_size = px.physics.get_farfield_pixel_size(
-    probe_shape, wavelength, distance, detector_pixel_size
-)
+pixel_size = wavelength * distance / (np.array(probe_shape) * detector_pixel_size)
 
 # cdtools' SHARP-style probe guess, including the 2 micrometre propagation
 # and radius-50 support used in gold_ball_ptycho.py.
@@ -111,7 +109,7 @@ probe = px.prop.from_farfield(
     jnp.asarray(np.sqrt(mean_intensity), dtype=jnp.complex64)
 )
 kernel = px.prop.get_kernel_angular_spectrum(
-    probe.shape, float(pixel_size.mean()), wavelength, 2e-6
+    probe.shape, pixel_size, wavelength, 2e-6
 )
 probe = px.prop.to_nearfield(probe, kernel)
 
@@ -136,8 +134,12 @@ q, _ = np.linalg.qr(modes.reshape(n_modes, -1).T)
 probes = 0.3 * np.linalg.norm(probe) * q.T.reshape(modes.shape)
 probes[0] = probe
 
-scan = px.scan.Scan.from_farfield(
-    positions, probes, wavelength, distance, detector_pixel_size, name="gold"
+scan = px.scan.Scan.from_positions(
+    positions, 
+    probes, 
+    wavelength, 
+    pixel_size, 
+    name="gold"
 )
 
 # Follow the cdtools example's raster-grid-pathology workaround.  As in cdtools,
@@ -158,7 +160,7 @@ n_selected = len(amplitudes)
 print(f"frames: {n_selected} of {n_frames}")
 print(f"detector/probe shape: {probe_shape}")
 print(f"object shape: {scan.object.shape}")
-print(f"object pixel size: {pixel_size.mean() * 1e9:.3f} nm")
+print(f"object pixel size: {np.round(pixel_size * 1e9, 1)} nm (y, x)")
 
 ###############################################################################
 # DM INITIALIZATION

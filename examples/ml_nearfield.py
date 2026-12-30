@@ -8,7 +8,6 @@ This is a standalone ptychox example.  It reads the CXI file directly with
 h5py; cdtools and PyTorch are not required.
 """
 
-from dataclasses import replace
 from pathlib import Path
 
 import equinox as eqx
@@ -72,19 +71,26 @@ amplitudes_std = jnp.where(bad_pixels, jnp.inf, 0.5)
 detector_pixel_size = np.linalg.norm(detector_basis, axis=0)
 positions = translations @ (detector_basis / detector_pixel_size)
 
+# The cone beam is equivalent to a parallel beam with demagnified pixels and
+# distance (Fresnel scaling theorem).
+magnification = (focus_distance + distance) / focus_distance
+pixel_size = detector_pixel_size / magnification
+kernel = px.prop.get_kernel_angular_spectrum(
+    amplitudes.shape[1:], pixel_size, wavelength, distance / magnification
+)
+
 # Start with the mean pattern as probe, propagated back to the sample.
 mean_amplitude = np.sqrt(np.mean(np.square(amplitudes), axis=0))
-scan = px.scan.Scan.from_nearfield(
+probe = px.prop.from_nearfield(mean_amplitude, kernel)
+
+scan = px.scan.Scan.from_positions(
     positions, 
-    mean_amplitude, 
+    probe, 
     wavelength, 
-    distance, 
-    detector_pixel_size,
-    focus_distance_m=focus_distance, 
-    name="siemens",
+    pixel_size, 
+    kernel=kernel, 
+    name="siemens"
 )
-probe = px.prop.from_nearfield(scan.probes[0], scan.kernel)
-scan = replace(scan, probes=probe[None])
 
 amplitudes = jnp.asarray(amplitudes)
 n_frames = len(amplitudes)
@@ -92,7 +98,7 @@ n_frames = len(amplitudes)
 print(f"frames: {n_frames}")
 print(f"detector/probe shape: {probe.shape}")
 print(f"object shape: {scan.object.shape}")
-print(f"object pixel size: {float(scan.pixel_size_m[0]) * 1e9:.1f} nm")
+print(f"object pixel size: {np.round(pixel_size * 1e9, 1)} nm (y, x)")
 
 ###############################################################################
 # RECONSTRUCTION

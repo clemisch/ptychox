@@ -48,9 +48,11 @@ def get_kernel_fresnel(dim, psize, wlen, dist, M=1., is_physical=False):
     """\
     Construct kernel for Fresnel propagator
     All distances in meters 
+    `psize` : pixel size, scalar or one value per axis
     `M` : geometric magnification and used for Fresnel scaling theorem
     """
-    freqs = [τ * np.fft.fftfreq(n, psize) for n in dim]
+    psize = jnp.broadcast_to(psize, len(dim))
+    freqs = [τ * jnp.fft.fftfreq(n, d) for n, d in zip(dim, psize)]
     coords = jnp.meshgrid(*freqs, indexing="ij", sparse=True)
 
     R2 = jnp.zeros(dim, "float32")
@@ -74,14 +76,15 @@ def get_kernel_angular_spectrum(dim, psize, wlen, dist):
     """\
     Construct kernel for angular spectrum propagator
     All distances in meters
+    `psize` : pixel size, scalar or one value per axis
 
     Implies `is_physical=False`, such that we can remove term for pure propagation
     from sqrt in exponent and make it numerically stable.
     """
-    psize = psize / wlen
+    psize = jnp.broadcast_to(psize, len(dim)) / wlen
     dist = dist / wlen
 
-    freqs = [jnp.fft.fftfreq(n, psize) for n in dim]
+    freqs = [jnp.fft.fftfreq(n, d) for n, d in zip(dim, psize)]
     coords = jnp.meshgrid(*freqs, indexing="ij", sparse=True)
 
     R2 = jnp.zeros(dim, "float32")

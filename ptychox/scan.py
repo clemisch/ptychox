@@ -5,7 +5,7 @@ import jax.numpy as jnp
 from dataclasses import dataclass, replace
 from functools import partial
 
-from . import physics, prop, utils
+from . import prop, utils
 
 
 # keeps the gradient of the sqrt finite, in units of intensity
@@ -33,7 +33,9 @@ class Scan:
     Model of a ptychographic scan. Measured data is not part of it.
 
     object: (V, U), complex
-    probes: (n_modes, Y, X), complex, mutually incoherent modes
+    probes: (n_modes, Y, X), complex, mutually incoherent modes. For a near-field
+        cone beam, treated as an equivalent parallel beam, they do not contain
+        the spherical phase of the beam.
     shifts: (N, 2), nominal shifts of the object in pixels, see utils.get_obj_crop
     shift_offsets: (N, 2), (refinable) corrections, added to shifts
     weights: (N,), real factor on the amplitude of the probe per frame, i.e.
@@ -65,105 +67,29 @@ class Scan:
 
 
     @classmethod
-    def from_farfield(
-        cls, 
-        positions_m, 
-        probes, 
-        wavelength_m, 
-        distance_m, 
-        detector_pixel_size_m,
-        padding=10, 
-        name="",
-    ):
-        """
-        Far-field scan with a flat object and no background.
-
-        positions_m: (N, 2), motion of the probe relative to the object, along
-            the two array axes
-        probes: (n_modes, Y, X) or (Y, X)
-        detector_pixel_size_m: scalar or one value per array axis
-        padding: margin around the scanned area in pixels, leaves room for the
-            refinement of positions
-        """
-        pixel_size_m = physics.get_farfield_pixel_size(
-            np.shape(probes)[-2:], 
-            wavelength_m, 
-            distance_m, 
-            detector_pixel_size_m            
-        )
-        scan = cls._from_pixel_size(
-            positions_m, 
-            probes, 
-            wavelength_m, 
-            pixel_size_m, 
-            padding, 
-            name
-        )
-
-        return scan
-
-
-    @classmethod
-    def from_nearfield(
-        cls, 
-        positions_m, 
-        probes, 
-        wavelength_m, 
-        distance_m, 
-        detector_pixel_size_m,
-        focus_distance_m=None, 
-        padding=10, 
-        name="",
-    ):
-        """
-        Near-field scan with a flat object and no background.
-
-        distance_m: from sample to detector
-        focus_distance_m: from focus to sample. The cone beam is described by an
-            equivalent parallel beam (Fresnel scaling theorem), so probes do not
-            contain the spherical phase of the beam. None means parallel beam.
-
-        See from_farfield for the other arguments.
-        """
-        magnification = 1.
-        if focus_distance_m is not None:
-            magnification = (focus_distance_m + distance_m) / focus_distance_m
-
-        pixel_size_m = np.broadcast_to(detector_pixel_size_m, 2) / magnification
-        if not np.isclose(*pixel_size_m, rtol=1e-4, atol=0.):
-            raise NotImplementedError("near-field needs square detector pixels")
-
-        kernel = prop.get_kernel_angular_spectrum(
-            np.shape(probes)[-2:],
-            float(pixel_size_m[0]),
-            wavelength_m,
-            distance_m / magnification,
-        )
-        scan = cls._from_pixel_size(
-            positions_m, 
-            probes, 
-            wavelength_m, 
-            pixel_size_m, 
-            padding, 
-            name
-        )
-        scan = replace(scan, kernel=kernel)
-
-        return scan
-
-
-    @classmethod
-    def _from_pixel_size(
+    def from_positions(
         cls, 
         positions_m, 
         probes, 
         wavelength_m, 
         pixel_size_m, 
-        padding, 
-        name
+        kernel=None,
+        padding=10, 
+        name="",
     ):
-        """Far-field scan for a given pixel size in the sample plane."""
+        """
+        Scan with a flat object and no background.
+
+        positions_m: (N, 2), motion of the probe relative to the object, along
+            the two array axes
+        probes: (n_modes, Y, X) or (Y, X)
+        pixel_size_m: in the sample plane, scalar or one value per array axis
+        kernel: near-field propagator for the same pixel size, None means far-field
+        padding: margin around the scanned area in pixels, leaves room for the
+            refinement of positions
+        """
         positions_m = np.asarray(positions_m, dtype="float64")
+        pixel_size_m = np.broadcast_to(pixel_size_m, 2)
         probes = jnp.asarray(probes, dtype="complex64")
         if probes.ndim == 2:
             probes = probes[None]
@@ -171,6 +97,8 @@ class Scan:
             raise ValueError(f"probes must be 2D or 3D, got shape {probes.shape}")
         if positions_m.ndim != 2 or positions_m.shape[1] != 2:
             raise ValueError(f"positions_m must be (N, 2), got {positions_m.shape}")
+        if kernel is not None and kernel.shape != probes.shape[1:]:
+            raise ValueError(f"kernel {kernel.shape} does not match probes {probes.shape}")
 
         p_shape = np.array(probes.shape[1:])
         positions = positions_m / pixel_size_m
@@ -188,7 +116,7 @@ class Scan:
             shift_offsets=jnp.zeros(shifts.shape, dtype="float32"),
             weights=None,
             background=None,
-            kernel=None,
+            kernel=kernel,
             pixel_size_m=jnp.asarray(pixel_size_m, dtype="float32"),
             wavelength_m=wavelength_m,
             name=name,
