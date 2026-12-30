@@ -66,8 +66,14 @@ class Scan:
 
     @classmethod
     def from_farfield(
-        cls, positions_m, probes, wavelength_m, distance_m, detector_pixel_size_m,
-        padding=10, name="",
+        cls, 
+        positions_m, 
+        probes, 
+        wavelength_m, 
+        distance_m, 
+        detector_pixel_size_m,
+        padding=10, 
+        name="",
     ):
         """
         Far-field scan with a flat object and no background.
@@ -79,6 +85,84 @@ class Scan:
         padding: margin around the scanned area in pixels, leaves room for the
             refinement of positions
         """
+        pixel_size_m = physics.get_farfield_pixel_size(
+            np.shape(probes)[-2:], 
+            wavelength_m, 
+            distance_m, 
+            detector_pixel_size_m            
+        )
+        scan = cls._from_pixel_size(
+            positions_m, 
+            probes, 
+            wavelength_m, 
+            pixel_size_m, 
+            padding, 
+            name
+        )
+
+        return scan
+
+
+    @classmethod
+    def from_nearfield(
+        cls, 
+        positions_m, 
+        probes, 
+        wavelength_m, 
+        distance_m, 
+        detector_pixel_size_m,
+        focus_distance_m=None, 
+        padding=10, 
+        name="",
+    ):
+        """
+        Near-field scan with a flat object and no background.
+
+        distance_m: from sample to detector
+        focus_distance_m: from focus to sample. The cone beam is described by an
+            equivalent parallel beam (Fresnel scaling theorem), so probes do not
+            contain the spherical phase of the beam. None means parallel beam.
+
+        See from_farfield for the other arguments.
+        """
+        magnification = 1.
+        if focus_distance_m is not None:
+            magnification = (focus_distance_m + distance_m) / focus_distance_m
+
+        pixel_size_m = np.broadcast_to(detector_pixel_size_m, 2) / magnification
+        if not np.isclose(*pixel_size_m, rtol=1e-4, atol=0.):
+            raise NotImplementedError("near-field needs square detector pixels")
+
+        kernel = prop.get_kernel_angular_spectrum(
+            np.shape(probes)[-2:],
+            float(pixel_size_m[0]),
+            wavelength_m,
+            distance_m / magnification,
+        )
+        scan = cls._from_pixel_size(
+            positions_m, 
+            probes, 
+            wavelength_m, 
+            pixel_size_m, 
+            padding, 
+            name
+        )
+        scan = replace(scan, kernel=kernel)
+
+        return scan
+
+
+    @classmethod
+    def _from_pixel_size(
+        cls, 
+        positions_m, 
+        probes, 
+        wavelength_m, 
+        pixel_size_m, 
+        padding, 
+        name
+    ):
+        """Far-field scan for a given pixel size in the sample plane."""
         positions_m = np.asarray(positions_m, dtype="float64")
         probes = jnp.asarray(probes, dtype="complex64")
         if probes.ndim == 2:
@@ -89,10 +173,6 @@ class Scan:
             raise ValueError(f"positions_m must be (N, 2), got {positions_m.shape}")
 
         p_shape = np.array(probes.shape[1:])
-        pixel_size_m = physics.get_farfield_pixel_size(
-            p_shape, wavelength_m, distance_m, detector_pixel_size_m
-        )
-
         positions = positions_m / pixel_size_m
         positions = positions - positions.min(axis=0) + padding
         o_shape = np.ceil(np.ptp(positions, axis=0)).astype(int) + p_shape + 2 * padding
